@@ -3,24 +3,89 @@ name: 自动任务-修改Zepp当天运动数据
 on:
   workflow_dispatch:
   schedule:
-    # 避开 GitHub Actions 整点高峰；每天北京时间 12:17 运行
-    - cron: '17 12 * * *'
-      timezone: 'Asia/Shanghai'
+    # GitHub 定时任务可能延迟或被丢弃；以下为北京时间 12:17、14:17、16:17、18:17 的备用触发（UTC）。
+    - cron: '17 4,6,8,10 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zepp-daily
+  cancel-in-progress: false
 
 jobs:
   run-python-script:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: '检出仓库代码'
         uses: actions/checkout@v7
+
       - name: '设置 Python 环境'
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+
       - name: '安装依赖项'
         run: pip install requests==2.26.0
-      - name: '运行主程序'
+
+      - name: '计算北京时间日期'
+        id: beijing-date
+        shell: bash
+        run: echo "date=$(TZ=Asia/Shanghai date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: '检查今天是否已成功'
+        id: success-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .zepp-success
+          key: zepp-success-${{ steps.beijing-date.outputs.date }}
+
+      - name: '今日已成功，跳过备用运行'
+        if: github.event_name != 'workflow_dispatch' && steps.success-cache.outputs.cache-hit == 'true'
+        run: echo "北京时间 ${{ steps.beijing-date.outputs.date }} 已成功提交过步数。"
+
+      - name: '运行主程序（失败自动重试）'
+        if: github.event_name == 'workflow_dispatch' || steps.success-cache.outputs.cache-hit != 'true'
+        shell: bash
         env:
           ACCOUNT: ${{ secrets.ACCOUNT }}
           PASSWORD: ${{ secrets.PASSWORD }}
-        run: python ./main.py
+        run: |
+          set -euo pipefail
+          success=false
+
+          for attempt in 1 2 3; do
+            echo "第 $attempt/3 次尝试"
+            set +e
+            output="$(python ./main.py 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "$output"
+
+            if [[ $status -eq 0 ]] \
+              && grep -q '步数修改成功' <<< "$output" \
+              && ! grep -Eq '错误:账号:.*(登录失败|获取 app_token 失败|步数修改失败)' <<< "$output"; then
+              success=true
+              break
+            fi
+
+            if [[ $attempt -lt 3 ]]; then
+              echo "本次提交失败，30 秒后重试。"
+              sleep 30
+            fi
+          done
+
+          if [[ "$success" != 'true' ]]; then
+            echo "::error::三次尝试均未成功提交步数。"
+            exit 1
+          fi
+
+          touch .zepp-success
+
+      - name: '记录今天已成功'
+        if: steps.success-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .zepp-success
+          key: zepp-success-${{ steps.beijing-date.outputs.date }}
