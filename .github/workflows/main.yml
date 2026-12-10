@@ -3,8 +3,8 @@ name: 自动任务-修改Zepp当天运动数据
 on:
   workflow_dispatch:
   schedule:
-    # GitHub 定时任务可能延迟或被丢弃；以下为北京时间 12:17、14:17、16:17、18:17 的备用触发（UTC）。
-    - cron: '17 4,6,8,10 * * *'
+    # 北京时间每天 12:00 和 20:00 各提交一次。
+    - cron: '0 4,12 * * *'
 
 permissions:
   contents: read
@@ -34,21 +34,10 @@ jobs:
         shell: bash
         run: echo "date=$(TZ=Asia/Shanghai date +%F)" >> "$GITHUB_OUTPUT"
 
-      - name: '检查今天是否已成功'
-        id: success-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: .zepp-success
-          key: zepp-success-${{ steps.beijing-date.outputs.date }}
-
-      - name: '今日已成功，跳过备用运行'
-        if: github.event_name != 'workflow_dispatch' && steps.success-cache.outputs.cache-hit == 'true'
-        run: echo "北京时间 ${{ steps.beijing-date.outputs.date }} 已成功提交过步数。"
-
       - name: '运行主程序（失败自动重试）'
-        if: github.event_name == 'workflow_dispatch' || steps.success-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
+          ZEPP_SUBMISSION_DATE: ${{ steps.beijing-date.outputs.date }}
           ACCOUNT: ${{ secrets.ACCOUNT }}
           PASSWORD: ${{ secrets.PASSWORD }}
         run: |
@@ -80,12 +69,3 @@ jobs:
             echo "::error::三次尝试均未成功提交步数。"
             exit 1
           fi
-
-          touch .zepp-success
-
-      - name: '记录今天已成功'
-        if: steps.success-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: .zepp-success
-          key: zepp-success-${{ steps.beijing-date.outputs.date }}
