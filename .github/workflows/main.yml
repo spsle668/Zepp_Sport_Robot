@@ -3,8 +3,8 @@ name: 自动任务-修改Zepp当天运动数据
 on:
   workflow_dispatch:
   schedule:
-    # 北京时间每天 12:00 和 20:00 各提交一次。
-    - cron: '0 4,12 * * *'
+    # 北京时间每天 12:00、20:00 和 22:00 各提交一次。
+    - cron: '0 4,12,14 * * *'
 
 permissions:
   contents: read
