@@ -3,14 +3,16 @@ name: 自动任务-修改Zepp当天运动数据
 on:
   workflow_dispatch:
   schedule:
-    # 北京时间每天 12:00、20:00 和 22:00 各提交一次。
-    - cron: '0 4,12,14 * * *'
+    # UTC：北京时间 12、20、22 点各提交一次，29 分再检查同一时段。
+    - cron: '0,29 4 * * *'
+    - cron: '0,29 12 * * *'
+    - cron: '0,29 14 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: zepp-daily
+  group: zepp-daily-${{ github.event.schedule || 'manual' }}
   cancel-in-progress: false
 
 jobs:
@@ -18,23 +20,54 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: '计算北京时间日期和时段'
+        id: beijing-date
+        shell: bash
+        env:
+          TZ: Asia/Shanghai
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          read -r day hour < <(date '+%F %H')
+          case "$SCHEDULE" in
+            '0,29 4 * * *') slot=12 ;;
+            '0,29 12 * * *') slot=20 ;;
+            '0,29 14 * * *') slot=22 ;;
+            '') slot=manual ;;
+            *) echo "::error::未知的定时时段"; exit 1 ;;
+          esac
+          if [[ "$slot" != manual ]] && (( 10#$hour < slot )); then
+            day=$(date -d "$day yesterday" +%F)
+          fi
+          echo "date=$day" >> "$GITHUB_OUTPUT"
+          echo "key=zepp-slot-$day-$slot" >> "$GITHUB_OUTPUT"
+          echo "提交时段：$day $slot（北京时间）"
+
+      - name: '检查本时段的成功记录'
+        if: github.event_name == 'schedule'
+        id: done
+        uses: actions/cache/restore@v6
+        with:
+          path: .zepp-slot-success
+          key: ${{ steps.beijing-date.outputs.key }}
+          lookup-only: true
+
       - name: '检出仓库代码'
+        if: steps.done.outputs.cache-hit != 'true'
         uses: actions/checkout@v7
 
       - name: '设置 Python 环境'
+        if: steps.done.outputs.cache-hit != 'true'
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: '安装依赖项'
+        if: steps.done.outputs.cache-hit != 'true'
         run: pip install requests==2.26.0
 
-      - name: '计算北京时间日期'
-        id: beijing-date
-        shell: bash
-        run: echo "date=$(TZ=Asia/Shanghai date +%F)" >> "$GITHUB_OUTPUT"
-
       - name: '运行主程序（失败自动重试）'
+        if: steps.done.outputs.cache-hit != 'true'
         shell: bash
         env:
           ZEPP_SUBMISSION_DATE: ${{ steps.beijing-date.outputs.date }}
@@ -69,3 +102,14 @@ jobs:
             echo "::error::三次尝试均未成功提交步数。"
             exit 1
           fi
+
+      - name: '写入本时段的成功标记'
+        if: github.event_name == 'schedule' && steps.done.outputs.cache-hit != 'true'
+        run: touch .zepp-slot-success
+
+      - name: '保存本时段的成功记录'
+        if: github.event_name == 'schedule' && steps.done.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .zepp-slot-success
+          key: ${{ steps.beijing-date.outputs.key }}
