@@ -3,16 +3,13 @@ name: 自动任务-修改Zepp当天运动数据
 on:
   workflow_dispatch:
   schedule:
-    # UTC：北京时间 12、20、22 点各提交一次，29 分再检查同一时段。
-    - cron: '0,29 4 * * *'
-    - cron: '0,29 12 * * *'
-    - cron: '0,29 14 * * *'
+    - cron: '*/5 * * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: zepp-daily-${{ github.event.schedule || 'manual' }}
+  group: zepp-submission-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -20,96 +17,171 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: '计算北京时间日期和时段'
-        id: beijing-date
+      - name: '确定需要检查的北京时间时段'
+        id: calendar
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           TZ: Asia/Shanghai
-          SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           read -r day hour < <(date '+%F %H')
-          case "$SCHEDULE" in
-            '0,29 4 * * *') slot=12 ;;
-            '0,29 12 * * *') slot=20 ;;
-            '0,29 14 * * *') slot=22 ;;
-            '') slot=manual ;;
-            *) echo "::error::未知的定时时段"; exit 1 ;;
-          esac
-          if [[ "$slot" != manual ]] && (( 10#$hour < slot )); then
+          hour=$((10#$hour))
+          if [[ "$EVENT_NAME" == schedule ]] && (( hour < 12 )); then
             day=$(date -d "$day yesterday" +%F)
+            hour=23
           fi
           echo "date=$day" >> "$GITHUB_OUTPUT"
-          echo "key=zepp-slot-$day-$slot" >> "$GITHUB_OUTPUT"
-          echo "提交时段：$day $slot（北京时间）"
+          echo "北京时间提交日期：$day"
+          if [[ "$EVENT_NAME" == schedule ]]; then
+            for slot in 12 20 22; do
+              if (( hour >= slot )); then
+                echo "slot$slot=true" >> "$GITHUB_OUTPUT"
+              fi
+            done
+          fi
 
-      - name: '检查本时段的成功记录'
-        if: github.event_name == 'schedule'
-        id: done
+      - name: '检查 12:00 的成功记录'
+        id: done-12
+        if: steps.calendar.outputs.slot12 == 'true'
         uses: actions/cache/restore@v6
         with:
           path: .zepp-slot-success
-          key: ${{ steps.beijing-date.outputs.key }}
+          key: zepp-slot-${{ steps.calendar.outputs.date }}-12
           lookup-only: true
 
+      - name: '检查 20:00 的成功记录'
+        id: done-20
+        if: steps.calendar.outputs.slot20 == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: .zepp-slot-success
+          key: zepp-slot-${{ steps.calendar.outputs.date }}-20
+          lookup-only: true
+
+      - name: '检查 22:00 的成功记录'
+        id: done-22
+        if: steps.calendar.outputs.slot22 == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: .zepp-slot-success
+          key: zepp-slot-${{ steps.calendar.outputs.date }}-22
+          lookup-only: true
+
+      - name: '找出待提交时段'
+        id: pending
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DUE_12: ${{ steps.calendar.outputs.slot12 }}
+          DONE_12: ${{ steps.done-12.outputs.cache-hit }}
+          DUE_20: ${{ steps.calendar.outputs.slot20 }}
+          DONE_20: ${{ steps.done-20.outputs.cache-hit }}
+          DUE_22: ${{ steps.calendar.outputs.slot22 }}
+          DONE_22: ${{ steps.done-22.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          slots=()
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            slots=(manual)
+          else
+            for slot in 12 20 22; do
+              due="DUE_$slot"
+              done="DONE_$slot"
+              if [[ "${!due}" == true && "${!done}" != true ]]; then
+                slots+=("$slot")
+              fi
+            done
+          fi
+          echo "slots=${slots[*]}" >> "$GITHUB_OUTPUT"
+          if (( ${#slots[@]} == 0 )); then
+            echo "当前所有到点时段均已成功提交。"
+          else
+            echo "待提交时段：${slots[*]}"
+          fi
+
       - name: '检出仓库代码'
-        if: steps.done.outputs.cache-hit != 'true'
+        if: steps.pending.outputs.slots != ''
         uses: actions/checkout@v7
 
       - name: '设置 Python 环境'
-        if: steps.done.outputs.cache-hit != 'true'
+        if: steps.pending.outputs.slots != ''
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: '安装依赖项'
-        if: steps.done.outputs.cache-hit != 'true'
+        if: steps.pending.outputs.slots != ''
         run: pip install requests==2.26.0
 
-      - name: '运行主程序（失败自动重试）'
-        if: steps.done.outputs.cache-hit != 'true'
+      - name: '提交待处理时段'
+        id: submit
+        if: steps.pending.outputs.slots != ''
         shell: bash
         env:
-          ZEPP_SUBMISSION_DATE: ${{ steps.beijing-date.outputs.date }}
+          SLOTS: ${{ steps.pending.outputs.slots }}
+          ZEPP_SUBMISSION_DATE: ${{ steps.calendar.outputs.date }}
           ACCOUNT: ${{ secrets.ACCOUNT }}
           PASSWORD: ${{ secrets.PASSWORD }}
         run: |
           set -euo pipefail
-          success=false
+          read -r -a slots <<< "$SLOTS"
+          result=0
 
-          for attempt in 1 2 3; do
-            echo "第 $attempt/3 次尝试"
-            set +e
-            output="$(python ./main.py 2>&1)"
-            status=$?
-            set -e
-            printf '%s\n' "$output"
+          for slot in "${slots[@]}"; do
+            echo "提交时段：$ZEPP_SUBMISSION_DATE $slot（北京时间）"
+            success=false
 
-            if [[ $status -eq 0 ]] \
-              && grep -q '步数修改成功' <<< "$output" \
-              && ! grep -Eq '错误:账号:.*(登录失败|获取 app_token 失败|步数修改失败)' <<< "$output"; then
-              success=true
-              break
-            fi
+            for attempt in 1 2 3; do
+              echo "第 $attempt/3 次尝试"
+              set +e
+              output="$(python ./main.py 2>&1)"
+              status=$?
+              set -e
+              printf '%s\n' "$output"
 
-            if [[ $attempt -lt 3 ]]; then
-              echo "本次提交失败，30 秒后重试。"
-              sleep 30
+              if [[ $status -eq 0 ]] \
+                && grep -q '步数修改成功' <<< "$output" \
+                && ! grep -Eq '错误:账号:.*(登录失败|获取 app_token 失败|步数修改失败)' <<< "$output"; then
+                success=true
+                break
+              fi
+
+              if [[ $attempt -lt 3 ]]; then
+                echo "本次提交失败，30 秒后重试。"
+                sleep 30
+              fi
+            done
+
+            if [[ "$success" == 'true' ]]; then
+              if [[ "$slot" != manual ]]; then
+                touch .zepp-slot-success
+                echo "slot$slot=true" >> "$GITHUB_OUTPUT"
+              fi
+            else
+              echo "::error::$slot 时段三次尝试均未成功提交步数。"
+              result=1
             fi
           done
+          exit "$result"
 
-          if [[ "$success" != 'true' ]]; then
-            echo "::error::三次尝试均未成功提交步数。"
-            exit 1
-          fi
-
-      - name: '写入本时段的成功标记'
-        if: github.event_name == 'schedule' && steps.done.outputs.cache-hit != 'true'
-        run: touch .zepp-slot-success
-
-      - name: '保存本时段的成功记录'
-        if: github.event_name == 'schedule' && steps.done.outputs.cache-hit != 'true'
+      - name: '保存 12:00 的成功记录'
+        if: ${{ !cancelled() && steps.submit.outputs.slot12 == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: .zepp-slot-success
-          key: ${{ steps.beijing-date.outputs.key }}
+          key: zepp-slot-${{ steps.calendar.outputs.date }}-12
+
+      - name: '保存 20:00 的成功记录'
+        if: ${{ !cancelled() && steps.submit.outputs.slot20 == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .zepp-slot-success
+          key: zepp-slot-${{ steps.calendar.outputs.date }}-20
+
+      - name: '保存 22:00 的成功记录'
+        if: ${{ !cancelled() && steps.submit.outputs.slot22 == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .zepp-slot-success
+          key: zepp-slot-${{ steps.calendar.outputs.date }}-22
